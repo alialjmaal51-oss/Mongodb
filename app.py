@@ -12,7 +12,7 @@ import dns.resolver
 
 # --- 1. إعداد التوكن ---
 # ضع التوكن الخاص بك بين العلامات "" أدناه
-TOKEN = "8462466366:AAGJVsKnVjClxORueYp00q2wJxHvKYhUgpM" 
+TOKEN = "" 
 
 # --- 2. حل مشكلة الاتصال (DNS Fix) ---
 try:
