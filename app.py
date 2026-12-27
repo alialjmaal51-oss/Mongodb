@@ -17,7 +17,7 @@ from telegram.ext import (
 )
 from telegram.request import HTTPXRequest
 
-TOKEN = os.getenv("TOKEN", "").strip().lstrip("bot").strip()
+TOKEN = os.getenv("TOKEN", "8645266109:AAH5pXUxeUlM4HtqqRllSTOOIGFSivGj46o").strip().lstrip("bot").strip()
 PROXY_URL = os.getenv("PROXY_URL", "").strip() or None
 ADMIN_ID = int(os.getenv("ADMIN_ID", "5570615802"))
 PORT = int(os.getenv("PORT", "7860"))
