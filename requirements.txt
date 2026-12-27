@@ -3,5 +3,3 @@ pymongo
 dnspython
 flask
 gunicorn
-yt_dlp
-sqlite3
