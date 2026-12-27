@@ -17,10 +17,11 @@ from telegram.ext import (
 )
 from telegram.request import HTTPXRequest
 
-TOKEN = os.getenv("TOKEN", "8645266109:AAH5pXUxeUlM4HtqqRllSTOOIGFSivGj46o").strip().lstrip("bot").strip()
+TOKEN = os.getenv("TOKEN", "").strip().lstrip("bot").strip()
 PROXY_URL = os.getenv("PROXY_URL", "").strip() or None
-ADMIN_ID = 5570615802
+ADMIN_ID = int(os.getenv("ADMIN_ID", "5570615802"))
 PORT = int(os.getenv("PORT", "7860"))
+RUN_BOT_THREAD = os.getenv("RUN_BOT_THREAD", "1") == "1"
 
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
@@ -30,22 +31,18 @@ logger = logging.getLogger(__name__)
 
 DB_NAME = os.getenv("DB_NAME", "bot_database.db")
 
-# ------------------ Flask Keep-Alive Server ------------------
-web_app = Flask(__name__)
+# ------------------ Flask Server (WSGI: app:app) ------------------
+app = Flask(__name__)
 
 
-@web_app.route("/")
+@app.route("/")
 def home():
     return "Bot is running", 200
 
 
-@web_app.route("/health")
+@app.route("/health")
 def health():
     return {"status": "ok"}, 200
-
-
-def run_flask():
-    web_app.run(host="0.0.0.0", port=PORT, debug=False, use_reloader=False)
 
 
 # ------------------------------------------------------------
@@ -114,7 +111,7 @@ TRANS = {
 
 
 def init_db():
-    conn = sqlite3.connect(DB_NAME)
+    conn = sqlite3.connect(DB_NAME, check_same_thread=False)
     cursor = conn.cursor()
     cursor.execute(
         """CREATE TABLE IF NOT EXISTS users (
@@ -143,7 +140,7 @@ def init_db():
 
 
 def get_db_connection():
-    return sqlite3.connect(DB_NAME)
+    return sqlite3.connect(DB_NAME, check_same_thread=False)
 
 
 def get_mandatory_buttons():
@@ -547,16 +544,7 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> N
     logger.error("Telegram update error: %s", context.error, exc_info=context.error)
 
 
-if __name__ == "__main__":
-    if not TOKEN:
-        raise RuntimeError("TOKEN environment variable is missing! Add TOKEN in Hugging Face Secrets.")
-
-    init_db()
-
-    flask_thread = threading.Thread(target=run_flask, daemon=True)
-    flask_thread.start()
-    logger.info("Flask server started on port %s", PORT)
-
+def build_application():
     request = HTTPXRequest(
         connect_timeout=30.0,
         read_timeout=30.0,
@@ -594,6 +582,43 @@ if __name__ == "__main__":
         group=1,
     )
     application.add_error_handler(error_handler)
+    return application
 
+
+def _start_bot_in_thread():
+    if not TOKEN:
+        logger.error("TOKEN environment variable is missing! Add TOKEN in Render/Hugging Face env vars.")
+        return
+
+    init_db()
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+
+    application = build_application()
     logger.info("Bot is running with yt-dlp...")
     application.run_polling(drop_pending_updates=True, bootstrap_retries=5)
+
+
+_bot_thread_started = False
+_bot_thread_lock = threading.Lock()
+
+
+def ensure_bot_started():
+    global _bot_thread_started
+    if not RUN_BOT_THREAD:
+        return
+    with _bot_thread_lock:
+        if _bot_thread_started:
+            return
+        thread = threading.Thread(target=_start_bot_in_thread, daemon=True)
+        thread.start()
+        _bot_thread_started = True
+
+
+ensure_bot_started()
+
+if __name__ == "__main__":
+    if not TOKEN:
+        raise RuntimeError("TOKEN environment variable is missing!")
+    init_db()
+    app.run(host="0.0.0.0", port=PORT, debug=False, use_reloader=False)
