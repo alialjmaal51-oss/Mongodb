@@ -4,7 +4,7 @@ import os
 import sqlite3
 import threading
 import time
-from flask import Flask
+from flask import Flask, request as flask_request
 import yt_dlp
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import (
@@ -21,7 +21,11 @@ TOKEN = os.getenv("TOKEN", "8645266109:AAH5pXUxeUlM4HtqqRllSTOOIGFSivGj46o").str
 PROXY_URL = os.getenv("PROXY_URL", "").strip() or None
 ADMIN_ID = int(os.getenv("ADMIN_ID", "5570615802"))
 PORT = int(os.getenv("PORT", "7860"))
-RUN_BOT_THREAD = os.getenv("RUN_BOT_THREAD", "1") == "1"
+WEBHOOK_BASE_URL = (
+    os.getenv("WEBHOOK_URL") or os.getenv("RENDER_EXTERNAL_URL") or ""
+).strip().rstrip("/")
+WEBHOOK_PATH = "/telegram/webhook"
+WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "").strip() or None
 
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
@@ -30,9 +34,14 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 DB_NAME = os.getenv("DB_NAME", "bot_database.db")
+DB_LOCK = threading.Lock()
 
 # ------------------ Flask Server (WSGI: app:app) ------------------
 app = Flask(__name__)
+
+_webhook_app = None
+_webhook_loop = None
+_webhook_init_lock = threading.Lock()
 
 
 @app.route("/")
@@ -43,6 +52,35 @@ def home():
 @app.route("/health")
 def health():
     return {"status": "ok"}, 200
+
+
+@app.route(WEBHOOK_PATH, methods=["POST"])
+def telegram_webhook():
+    if WEBHOOK_SECRET:
+        header_secret = flask_request.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
+        if header_secret != WEBHOOK_SECRET:
+            return {"ok": False, "error": "unauthorized"}, 403
+
+    payload = flask_request.get_json(force=True, silent=True)
+    if not payload:
+        return {"ok": False}, 400
+
+    bot_app = _ensure_webhook_initialized()
+    if bot_app is None or _webhook_loop is None:
+        return {"ok": False, "error": "bot not initialized"}, 503
+
+    async def _process():
+        update = Update.de_json(payload, bot_app.bot)
+        await bot_app.process_update(update)
+
+    future = asyncio.run_coroutine_threadsafe(_process(), _webhook_loop)
+    try:
+        future.result(timeout=30)
+    except Exception:
+        logger.exception("Webhook update processing failed")
+        return {"ok": False}, 500
+
+    return {"ok": True}, 200
 
 
 # ------------------------------------------------------------
@@ -110,37 +148,39 @@ TRANS = {
 }
 
 
-def init_db():
-    conn = sqlite3.connect(DB_NAME, check_same_thread=False)
-    cursor = conn.cursor()
-    cursor.execute(
-        """CREATE TABLE IF NOT EXISTS users (
-            user_id INTEGER PRIMARY KEY,
-            username TEXT,
-            date_joined TEXT,
-            language TEXT
-        )"""
-    )
-    try:
-        cursor.execute("ALTER TABLE users ADD COLUMN language TEXT")
-    except sqlite3.OperationalError:
-        pass
-    cursor.execute(
-        """CREATE TABLE IF NOT EXISTS settings (
-            id INTEGER PRIMARY KEY,
-            maintenance_mode INTEGER DEFAULT 0,
-            ban_list TEXT DEFAULT ''
-        )"""
-    )
-    cursor.execute("SELECT count(*) FROM settings")
-    if cursor.fetchone()[0] == 0:
-        cursor.execute("INSERT INTO settings (id, maintenance_mode, ban_list) VALUES (1, 0, '')")
-    conn.commit()
-    conn.close()
-
-
 def get_db_connection():
-    return sqlite3.connect(DB_NAME, check_same_thread=False)
+    conn = sqlite3.connect(DB_NAME, check_same_thread=False, timeout=30.0)
+    return conn
+
+
+def init_db():
+    with DB_LOCK:
+        conn = get_db_connection()
+        cursor = conn.cursor()
+        cursor.execute(
+            """CREATE TABLE IF NOT EXISTS users (
+                user_id INTEGER PRIMARY KEY,
+                username TEXT,
+                date_joined TEXT,
+                language TEXT
+            )"""
+        )
+        try:
+            cursor.execute("ALTER TABLE users ADD COLUMN language TEXT")
+        except sqlite3.OperationalError:
+            pass
+        cursor.execute(
+            """CREATE TABLE IF NOT EXISTS settings (
+                id INTEGER PRIMARY KEY,
+                maintenance_mode INTEGER DEFAULT 0,
+                ban_list TEXT DEFAULT ''
+            )"""
+        )
+        cursor.execute("SELECT count(*) FROM settings")
+        if cursor.fetchone()[0] == 0:
+            cursor.execute("INSERT INTO settings (id, maintenance_mode, ban_list) VALUES (1, 0, '')")
+        conn.commit()
+        conn.close()
 
 
 def get_mandatory_buttons():
@@ -151,9 +191,10 @@ def get_mandatory_buttons():
 
 
 def get_user_lang(user_id: int):
-    conn = get_db_connection()
-    res = conn.execute("SELECT language FROM users WHERE user_id = ?", (user_id,)).fetchone()
-    conn.close()
+    with DB_LOCK:
+        conn = get_db_connection()
+        res = conn.execute("SELECT language FROM users WHERE user_id = ?", (user_id,)).fetchone()
+        conn.close()
     return res[0] if res and res[0] else None
 
 
@@ -173,14 +214,15 @@ def is_admin_awaiting_input(context: ContextTypes.DEFAULT_TYPE) -> bool:
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
-    conn = get_db_connection()
-    conn.execute(
-        "INSERT OR IGNORE INTO users (user_id, username, date_joined) VALUES (?, ?, ?)",
-        (user.id, user.username, time.strftime("%Y-%m-%d %H:%M:%S")),
-    )
-    conn.commit()
-    settings = conn.execute("SELECT maintenance_mode, ban_list FROM settings WHERE id=1").fetchone()
-    conn.close()
+    with DB_LOCK:
+        conn = get_db_connection()
+        conn.execute(
+            "INSERT OR IGNORE INTO users (user_id, username, date_joined) VALUES (?, ?, ?)",
+            (user.id, user.username, time.strftime("%Y-%m-%d %H:%M:%S")),
+        )
+        conn.commit()
+        settings = conn.execute("SELECT maintenance_mode, ban_list FROM settings WHERE id=1").fetchone()
+        conn.close()
 
     if str(user.id) in get_ban_set(settings[1]):
         return
@@ -233,9 +275,10 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     text = (update.message.text or "").strip()
-    conn = get_db_connection()
-    settings = conn.execute("SELECT maintenance_mode, ban_list FROM settings WHERE id=1").fetchone()
-    conn.close()
+    with DB_LOCK:
+        conn = get_db_connection()
+        settings = conn.execute("SELECT maintenance_mode, ban_list FROM settings WHERE id=1").fetchone()
+        conn.close()
 
     if str(user_id) in get_ban_set(settings[1]):
         return
@@ -348,10 +391,11 @@ async def admin_panel_view(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif update.effective_user.id != ADMIN_ID:
         return
 
-    conn = get_db_connection()
-    total_users = conn.execute("SELECT count(*) FROM users").fetchone()[0]
-    m_mode = conn.execute("SELECT maintenance_mode FROM settings WHERE id=1").fetchone()[0]
-    conn.close()
+    with DB_LOCK:
+        conn = get_db_connection()
+        total_users = conn.execute("SELECT count(*) FROM users").fetchone()[0]
+        m_mode = conn.execute("SELECT maintenance_mode FROM settings WHERE id=1").fetchone()[0]
+        conn.close()
 
     status = "🟢 𝐎𝐧𝐥𝐢𝐧𝐞" if m_mode == 0 else "🔴 𝐌𝐚𝐢𝐧𝐭𝐞𝐧𝐚𝐧𝐜𝐞"
     text = (
@@ -395,10 +439,11 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if data.startswith("set_lang_"):
         new_lang = data.split("_")[2]
-        conn = get_db_connection()
-        conn.execute("UPDATE users SET language = ? WHERE user_id = ?", (new_lang, user_id))
-        conn.commit()
-        conn.close()
+        with DB_LOCK:
+            conn = get_db_connection()
+            conn.execute("UPDATE users SET language = ? WHERE user_id = ?", (new_lang, user_id))
+            conn.commit()
+            conn.close()
         await query.answer(TRANS[new_lang]["lang_set"])
         await show_main_menu(update, context, new_lang)
         return
@@ -435,18 +480,25 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.answer("⛔ Access Denied", show_alert=True)
         return
 
-    conn = get_db_connection()
-    if data == "lock_bot":
-        conn.execute("UPDATE settings SET maintenance_mode=1 WHERE id=1")
-        conn.commit()
-        await query.answer("🔒 Bot Locked")
-        await admin_panel_view(update, context)
-    elif data == "unlock_bot":
-        conn.execute("UPDATE settings SET maintenance_mode=0 WHERE id=1")
-        conn.commit()
-        await query.answer("🔓 Bot Unlocked")
-        await admin_panel_view(update, context)
-    elif data == "stats":
+    with DB_LOCK:
+        conn = get_db_connection()
+        if data == "lock_bot":
+            conn.execute("UPDATE settings SET maintenance_mode=1 WHERE id=1")
+            conn.commit()
+            conn.close()
+            await query.answer("🔒 Bot Locked")
+            await admin_panel_view(update, context)
+            return
+        if data == "unlock_bot":
+            conn.execute("UPDATE settings SET maintenance_mode=0 WHERE id=1")
+            conn.commit()
+            conn.close()
+            await query.answer("🔓 Bot Unlocked")
+            await admin_panel_view(update, context)
+            return
+        conn.close()
+
+    if data == "stats":
         await query.answer("Stats Updated")
         await admin_panel_view(update, context)
     elif data == "broadcast":
@@ -467,7 +519,6 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "➢ 𝐒𝐞𝐧𝐝 𝐔𝐬𝐞𝐫 𝐈𝐃 𝐭𝐨 𝐔𝐧𝐛𝐚𝐧:",
             reply_markup=InlineKeyboardMarkup(get_mandatory_buttons()),
         )
-    conn.close()
 
 
 async def admin_input_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -477,9 +528,10 @@ async def admin_input_handler(update: Update, context: ContextTypes.DEFAULT_TYPE
     kb = InlineKeyboardMarkup(get_mandatory_buttons())
 
     if context.user_data.get("awaiting_broadcast"):
-        conn = get_db_connection()
-        users = conn.execute("SELECT user_id FROM users").fetchall()
-        conn.close()
+        with DB_LOCK:
+            conn = get_db_connection()
+            users = conn.execute("SELECT user_id FROM users").fetchall()
+            conn.close()
         success, failed = 0, 0
         msg = await update.message.reply_text("➢ 𝐒𝐭𝐚𝐫𝐭𝐢𝐧𝐠 𝐁𝐫𝐨𝐚𝐝𝐜𝐚𝐬𝐭...", reply_markup=kb)
         for (target_id,) in users:
@@ -516,28 +568,29 @@ async def admin_input_handler(update: Update, context: ContextTypes.DEFAULT_TYPE
         return
 
     text = (update.message.text or "").strip()
-    conn = get_db_connection()
-    current_bans = conn.execute("SELECT ban_list FROM settings WHERE id=1").fetchone()[0]
-    ban_set = get_ban_set(current_bans)
+    with DB_LOCK:
+        conn = get_db_connection()
+        current_bans = conn.execute("SELECT ban_list FROM settings WHERE id=1").fetchone()[0]
+        ban_set = get_ban_set(current_bans)
 
-    if context.user_data.get("awaiting_ban"):
-        if text.isdigit():
-            ban_set.add(text)
-            conn.execute("UPDATE settings SET ban_list=? WHERE id=1", (",".join(sorted(ban_set)),))
-            conn.commit()
-            await update.message.reply_text(f"🚫 𝐔𝐬𝐞𝐫 {text} 𝐁𝐚𝐧𝐧𝐞𝐝.", reply_markup=kb)
-        context.user_data["awaiting_ban"] = False
-    elif context.user_data.get("awaiting_unban"):
-        if text.isdigit():
-            if text in ban_set:
-                ban_set.remove(text)
+        if context.user_data.get("awaiting_ban"):
+            if text.isdigit():
+                ban_set.add(text)
                 conn.execute("UPDATE settings SET ban_list=? WHERE id=1", (",".join(sorted(ban_set)),))
                 conn.commit()
-                await update.message.reply_text(f"✅ 𝐔𝐬𝐞𝐫 {text} 𝐔𝐧𝐛𝐚𝐧𝐧𝐞𝐝.", reply_markup=kb)
-            else:
-                await update.message.reply_text("⚠︎ 𝐔𝐬𝐞𝐫 𝐧𝐨𝐭 𝐢𝐧 𝐛𝐚𝐧 𝐥𝐢𝐬𝐭.", reply_markup=kb)
-        context.user_data["awaiting_unban"] = False
-    conn.close()
+                await update.message.reply_text(f"🚫 𝐔𝐬𝐞𝐫 {text} 𝐁𝐚𝐧𝐧𝐞𝐝.", reply_markup=kb)
+            context.user_data["awaiting_ban"] = False
+        elif context.user_data.get("awaiting_unban"):
+            if text.isdigit():
+                if text in ban_set:
+                    ban_set.remove(text)
+                    conn.execute("UPDATE settings SET ban_list=? WHERE id=1", (",".join(sorted(ban_set)),))
+                    conn.commit()
+                    await update.message.reply_text(f"✅ 𝐔𝐬𝐞𝐫 {text} 𝐔𝐧𝐛𝐚𝐧𝐧𝐞𝐝.", reply_markup=kb)
+                else:
+                    await update.message.reply_text("⚠︎ 𝐔𝐬𝐞𝐫 𝐧𝐨𝐭 𝐢𝐧 𝐛𝐚𝐧 𝐥𝐢𝐬𝐭.", reply_markup=kb)
+            context.user_data["awaiting_unban"] = False
+        conn.close()
 
 
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -585,40 +638,76 @@ def build_application():
     return application
 
 
-def _start_bot_in_thread():
-    if not TOKEN:
-        logger.error("TOKEN environment variable is missing! Add TOKEN in Render/Hugging Face env vars.")
-        return
-
-    init_db()
-    loop = asyncio.new_event_loop()
+def _run_webhook_loop(bot_app, loop, ready_event):
     asyncio.set_event_loop(loop)
 
-    application = build_application()
-    logger.info("Bot is running with yt-dlp...")
-    application.run_polling(drop_pending_updates=True, bootstrap_retries=5)
+    async def _setup():
+        await bot_app.initialize()
+        await bot_app.start()
+        if WEBHOOK_BASE_URL:
+            webhook_url = f"{WEBHOOK_BASE_URL}{WEBHOOK_PATH}"
+            kwargs = {
+                "url": webhook_url,
+                "drop_pending_updates": True,
+            }
+            if WEBHOOK_SECRET:
+                kwargs["secret_token"] = WEBHOOK_SECRET
+            await bot_app.bot.set_webhook(**kwargs)
+            logger.info("Webhook configured at %s", webhook_url)
+        else:
+            logger.warning("WEBHOOK_BASE_URL is empty; set RENDER_EXTERNAL_URL or WEBHOOK_URL for webhook mode.")
+
+    loop.run_until_complete(_setup())
+    ready_event.set()
+    loop.run_forever()
 
 
-_bot_thread_started = False
-_bot_thread_lock = threading.Lock()
+def _ensure_webhook_initialized():
+    global _webhook_app, _webhook_loop
+    if _webhook_app is not None and _webhook_loop is not None:
+        return _webhook_app
+
+    with _webhook_init_lock:
+        if _webhook_app is not None and _webhook_loop is not None:
+            return _webhook_app
+        if not TOKEN:
+            logger.error("TOKEN environment variable is missing!")
+            return None
+
+        init_db()
+        bot_app = build_application()
+        loop = asyncio.new_event_loop()
+        ready_event = threading.Event()
+        worker = threading.Thread(
+            target=_run_webhook_loop,
+            args=(bot_app, loop, ready_event),
+            daemon=True,
+        )
+        worker.start()
+        ready_event.wait(timeout=20)
+        _webhook_app = bot_app
+        _webhook_loop = loop
+        return _webhook_app
 
 
-def ensure_bot_started():
-    global _bot_thread_started
-    if not RUN_BOT_THREAD:
-        return
-    with _bot_thread_lock:
-        if _bot_thread_started:
-            return
-        thread = threading.Thread(target=_start_bot_in_thread, daemon=True)
-        thread.start()
-        _bot_thread_started = True
+def run_flask():
+    app.run(host="0.0.0.0", port=PORT, debug=False, use_reloader=False)
 
 
-ensure_bot_started()
+if __name__ != "__main__" and os.getenv("BOT_MODE", "auto") != "polling":
+    # Gunicorn / WSGI entry: initialize webhook in background so /telegram/webhook receives updates.
+    _ensure_webhook_initialized()
 
 if __name__ == "__main__":
     if not TOKEN:
         raise RuntimeError("TOKEN environment variable is missing!")
+
     init_db()
-    app.run(host="0.0.0.0", port=PORT, debug=False, use_reloader=False)
+
+    flask_thread = threading.Thread(target=run_flask, daemon=True)
+    flask_thread.start()
+    logger.info("Flask server started on port %s", PORT)
+
+    application = build_application()
+    logger.info("Bot is running with yt-dlp (polling)...")
+    application.run_polling(drop_pending_updates=True, bootstrap_retries=5)
